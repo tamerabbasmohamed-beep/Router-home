@@ -1,0 +1,46 @@
+name: Daily paper trading
+# Runs after the US market closes; orders fill at the next open. Paper account only.
+on:
+  schedule:
+    - cron: "30 22 * * 1-5"
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+jobs:
+  trade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency: daily-bot
+    env:
+      ALPACA_KEY_ID: ${{ secrets.ALPACA_KEY_ID }}
+      ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+    steps:
+      - name: Stop here until the paper keys are added
+        if: env.ALPACA_KEY_ID == ''
+        run: echo "::notice::No Alpaca paper keys yet, nothing to do."
+      - uses: actions/checkout@v4
+        if: env.ALPACA_KEY_ID != ''
+      - uses: actions/setup-python@v5
+        if: env.ALPACA_KEY_ID != ''
+        with:
+          python-version: "3.13"
+      - if: env.ALPACA_KEY_ID != ''
+        run: |
+          pip install -q -r requirements.txt
+          python -m pytest -q
+          python -m tradebot.run --execute
+      - name: Tell the owner when something failed
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="البوت محتاج مراجعة"
+          open=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number')
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --body "حصلت مشكلة تانية: $RUN"
+          else
+            gh issue create --title "$title" --assignee "$GITHUB_REPOSITORY_OWNER" --body "تشغيل اليوم فشل أو أمر اترفض. التفاصيل: $RUN"
+          fi
