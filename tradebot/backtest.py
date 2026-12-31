@@ -9,7 +9,7 @@ from dataclasses import replace
 import pandas as pd
 import requests
 
-from .config import CONFIG, PROFILES, Config
+from .config import APPROVED, PROFILES, Config
 from .strategy import target_positions
 
 URL = "https://query1.finance.yahoo.com/v8/finance/chart/{}"
@@ -35,7 +35,8 @@ def parse_prices(payload: dict) -> pd.DataFrame:
 def simulate(prices: dict[str, pd.DataFrame], cfg: Config, cost: float, start: str, end: str | None = None):
     """Return (equity curve, gain of each closed trade after costs, loss-limit date or None).
 
-    Decisions use one day's close and fill at the next day's open, like the bot.
+    Decisions use one day's close and fill at the next day's open, like the bot, and shares
+    are held until they settle.
     Idle cash earns nothing.
     """
     symbols = [s for s in cfg.symbols if s in prices]
@@ -44,12 +45,12 @@ def simulate(prices: dict[str, pd.DataFrame], cfg: Config, cost: float, start: s
     closes = pd.DataFrame({s: prices[s]["close"] for s in symbols}).loc[signal.index].to_numpy()
     want = signal.to_numpy()
     n = len(symbols)
-    shares, spent = [0.0] * n, [0.0] * n
+    shares, spent, bought = [0.0] * n, [0.0] * n, [0] * n
     cash = equity = peak = 1.0
     halted, pause_buys, gains, curve = None, False, [], [1.0]
     for t in range(1, len(signal)):
         for k in range(n):
-            if shares[k] and (halted or not want[t - 1][k]):
+            if shares[k] and bought[k] < t - 1 and (halted or not want[t - 1][k]):  # settled first
                 proceeds = shares[k] * opens[t][k] * (1 - cost)
                 gains.append(proceeds / spent[k] - 1)
                 cash, shares[k] = cash + proceeds, 0.0
@@ -59,7 +60,7 @@ def simulate(prices: dict[str, pd.DataFrame], cfg: Config, cost: float, start: s
                 if want[t - 1][k] and not shares[k]:
                     usd = min(cfg.max_position * equity, cfg.max_exposure * equity - invested, cash)
                     if usd > 1e-9:
-                        shares[k], spent[k] = usd * (1 - cost) / opens[t][k], usd
+                        shares[k], spent[k], bought[k] = usd * (1 - cost) / opens[t][k], usd, t
                         cash, invested = cash - usd, invested + usd
         new = cash + sum(shares[k] * closes[t][k] for k in range(n))
         pause_buys = new <= equity * (1 - cfg.max_daily_loss)
@@ -79,28 +80,17 @@ def stats(curve: pd.Series) -> dict:
     }
 
 
-def scenarios() -> dict[str, Config]:
-    """Each risk idea on its own, then speed of trading on the whole account."""
-    first = replace(CONFIG, symbols=("SPY",), max_position=0.20, max_exposure=0.20, stop_atr=0,
-                    max_daily_loss=1.0, max_drawdown=0.20)
-    four = replace(first, symbols=("SPY", "QQQ", "IWM", "DIA"))
-    whole = replace(first, max_position=1.0, max_exposure=1.0, max_drawdown=1.0)
+def scenarios(symbols: tuple[str, ...]) -> dict[str, Config]:
+    size = dict(symbols=symbols, max_position=0.20 / len(symbols))
+    slow, short = replace(PROFILES["slow"], **size), replace(PROFILES["short"], **size)
+    whole = dict(max_position=1 / len(symbols), max_exposure=1.0, max_drawdown=1.0)
     return {
-        "first version: SPY, 20%": first,
-        "+ daily loss pause 2%": replace(first, max_daily_loss=0.02),
-        "+ stop at 1.5 daily ranges": replace(first, stop_atr=1.5),
-        "+ stop at 3 daily ranges": replace(first, stop_atr=3.0),
-        "+ 4 funds, 5% each, 20% total": replace(four, max_position=0.05),
-        "+ 4 funds, 10% each, 20% total": replace(four, max_position=0.10),
-        "+ 4 funds, 10% each, 40% total": replace(four, max_position=0.10, max_exposure=0.40),
-        "BOT, short profile": PROFILES["short"],
-        "BOT, slow profile": PROFILES["slow"],
-        "whole account, dip": whole,
-        "whole account, dip, stop 1.5": replace(whole, stop_atr=1.5),
-        "whole account, dip, stop 3": replace(whole, stop_atr=3.0),
-        "whole account, 5-day trend": replace(whole, strategy="trend", sma_days=5, band=0),
-        "whole account, 10-day trend": replace(whole, strategy="trend", sma_days=10, band=0),
-        "whole account, 200-day trend": replace(whole, strategy="trend"),
+        "slow (the bot), invests 20%": slow,
+        "slow, stop at 3 daily ranges": replace(slow, stop_atr=3.0),
+        "slow, whole account": replace(slow, **whole),
+        "short, invests 20%": short,
+        "short, stop at 3 daily ranges": replace(short, stop_atr=3.0),
+        "short, whole account": replace(short, **whole),
     }
 
 
@@ -108,22 +98,23 @@ def main(argv=None) -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--cost", type=float, default=0.0005, help="cost of each buy or sell, 0.0005 = 0.05%%")
     args = p.parse_args(argv)
-    prices = {s: load_prices(s) for s in ("SPY", "QQQ", "IWM", "DIA")}
-    first_day = max(df.index[200] for df in prices.values()).date().isoformat()
     print(f"cost {args.cost:.2%} per order; the last column is growth per year at double that cost")
-    for start, end in ((first_day, None), (first_day, "2012"), ("2013", None), ("2026", None)):
-        hold = prices["SPY"]["close"].loc[start:end]
-        years = (hold.index[-1] - hold.index[0]).days / 365.25
-        s = stats(hold)
-        print(f"\n{hold.index[0].date()} to {hold.index[-1].date()}")
+    # The screened funds are young, so the same rules are also shown on SPY's longer history.
+    # SPY is a yardstick only: it is not screened and the bot refuses to buy it.
+    for symbols in (tuple(APPROVED), ("SPY",)):
+        prices = {s: load_prices(s) for s in symbols}
+        start = max(df.index[200] for df in prices.values()).date().isoformat()
+        print(f"\n{' + '.join(symbols)}, {start} to {min(df.index[-1] for df in prices.values()).date()}")
         print(f"{'':<34}{'per year':>9}{'worst fall':>11}{'trades/yr':>10}{'wins':>6}{'worst trade':>12}{'2x cost':>9}")
-        print(f"{'buy and hold SPY':<34}{s['cagr']:>9.1%}{s['max_dd']:>11.1%}")
-        for name, cfg in scenarios().items():
-            curve, gains, halted = simulate(prices, cfg, args.cost, start, end)
-            double = stats(simulate(prices, cfg, 2 * args.cost, start, end)[0])["cagr"]
-            s = stats(curve)
+        for s, df in prices.items():
+            r = stats(df["close"].loc[start:])
+            print(f"{'buy and hold ' + s:<34}{r['cagr']:>9.1%}{r['max_dd']:>11.1%}")
+        for name, cfg in scenarios(symbols).items():
+            curve, gains, halted = simulate(prices, cfg, args.cost, start)
+            double = stats(simulate(prices, cfg, 2 * args.cost, start)[0])["cagr"]
+            r, years = stats(curve), (curve.index[-1] - curve.index[0]).days / 365.25
             wins = sum(g > 0 for g in gains) / max(len(gains), 1)
-            print(f"{name:<34}{s['cagr']:>9.2%}{s['max_dd']:>11.1%}{len(gains) / years:>10.1f}{wins:>6.0%}"
+            print(f"{name:<34}{r['cagr']:>9.2%}{r['max_dd']:>11.1%}{len(gains) / years:>10.1f}{wins:>6.0%}"
                   f"{min(gains, default=0):>12.1%}{double:>9.2%}" + (f"  loss limit hit {halted}" if halted else ""))
 
 

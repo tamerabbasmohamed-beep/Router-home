@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from .broker import PaperBroker
-from .config import PROFILES, Config
+from .config import APPROVED, PROFILES, Config
 from .strategy import analyse
 
 NEW_YORK = ZoneInfo("America/New_York")
@@ -20,10 +20,15 @@ def finished_days(prices: pd.DataFrame, now: datetime) -> pd.DataFrame:
 
 def decide(broker, cfg: Config, now: datetime) -> tuple[list[tuple], list[str]]:
     """Return (orders, report lines). Raises instead of trading on bad data."""
+    not_approved = [s for s in cfg.symbols if s not in APPROVED]
+    if not_approved:
+        raise RuntimeError(f"not on the approved list, refusing to trade: {', '.join(not_approved)}")
     account = broker.account()
     if account.get("trading_blocked") or account.get("account_blocked"):
         raise RuntimeError("the broker has blocked trading on this account")
     equity, cash = float(account["equity"]), float(account["cash"])
+    if cash < 0:
+        raise RuntimeError("the account owes money to the broker; the bot never trades with borrowed money")
     yesterday = float(account.get("last_equity") or equity)
     peak = max(broker.peak_equity(), equity)
     halted = equity <= peak * (1 - cfg.max_drawdown)
@@ -35,6 +40,9 @@ def decide(broker, cfg: Config, now: datetime) -> tuple[list[tuple], list[str]]:
         report.append(f"lost {1 - equity / yesterday:.1%} since yesterday: no new buys today")
 
     positions, pending = broker.positions(), broker.open_order_symbols()
+    if any(value < 0 for value in positions.values()):
+        raise RuntimeError("the account holds a short position; the bot only trades shares it owns")
+    unsettled = broker.unsettled(now)
     # An order still waiting may be a buy, so count it as a full position.
     invested = sum(positions.values()) + sum(cfg.max_position * equity for s in pending if s not in positions)
     start = (now - timedelta(days=cfg.sma_days * 4)).date().isoformat()
@@ -44,6 +52,9 @@ def decide(broker, cfg: Config, now: datetime) -> tuple[list[tuple], list[str]]:
             report.append(f"{symbol}: an order is already waiting, skipped")
             continue
         held = positions.get(symbol, 0) > 0
+        if held and symbol in unsettled:
+            report.append(f"{symbol}: bought in the latest session, kept until the shares are fully ours")
+            continue
         if halted:  # must work even when price data is missing
             if held:
                 sells.append(("sell", symbol))
@@ -78,9 +89,11 @@ def decide(broker, cfg: Config, now: datetime) -> tuple[list[tuple], list[str]]:
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--execute", action="store_true", help="send the orders to the paper account")
-    p.add_argument("--profile", choices=PROFILES, default="short", help="which set of rules to follow")
+    p.add_argument("--profile", choices=PROFILES, default="slow", help="which set of rules to follow")
     args = p.parse_args(argv)
     broker = PaperBroker.from_env()
+    if args.execute:
+        broker.forbid_borrowing()
     orders, report = decide(broker, PROFILES[args.profile], datetime.now(NEW_YORK))
     print(f"rules: {args.profile}")
     print("\n".join(report))

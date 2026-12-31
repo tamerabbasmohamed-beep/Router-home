@@ -1,6 +1,7 @@
 """Minimal Alpaca client. It can only reach the paper (simulated money) account."""
 import os
 import time
+from datetime import datetime, timedelta
 
 import pandas as pd
 import requests
@@ -39,6 +40,25 @@ class PaperBroker:
 
     def account(self) -> dict:
         return self._call("GET", f"{PAPER_URL}/v2/account")
+
+    def forbid_borrowing(self) -> None:
+        """Switch off margin, short selling and options, and check that the broker agreed."""
+        wanted = {"max_margin_multiplier": "1", "no_shorting": True, "max_options_trading_level": 0}
+        got = self._call("PATCH", f"{PAPER_URL}/v2/account/configurations", json=wanted)
+        if (float(got.get("max_margin_multiplier", 0)) != 1 or got.get("no_shorting") is not True
+                or got.get("max_options_trading_level") != 0):
+            raise RuntimeError("the broker did not switch off margin, short selling and options; not trading")
+
+    def unsettled(self, now: datetime) -> set[str]:
+        """Funds bought in the latest session. US shares settle one trading day later."""
+        week_ago = (now - timedelta(days=10)).date().isoformat()
+        days = self._call("GET", f"{PAPER_URL}/v2/calendar",
+                          params={"start": week_ago, "end": now.date().isoformat()})
+        latest = max(d["date"] for d in days)
+        orders = self._call("GET", f"{PAPER_URL}/v2/orders", params={
+            "status": "all", "after": f"{week_ago}T00:00:00Z", "limit": 500, "direction": "desc"})
+        return {o["symbol"] for o in orders if o["side"] == "buy" and o.get("filled_at")
+                and pd.Timestamp(o["filled_at"]).tz_convert("America/New_York").date().isoformat() >= latest}
 
     def positions(self) -> dict[str, float]:
         """Dollar value of each fund held."""

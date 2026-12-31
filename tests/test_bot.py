@@ -6,9 +6,15 @@ import requests
 
 from tradebot import broker as broker_mod
 from tradebot.backtest import parse_prices, simulate
-from tradebot.config import PROFILES, Config
+from tradebot.config import APPROVED, PROFILES, Config
 from tradebot.run import NEW_YORK, decide, finished_days, main
 from tradebot.strategy import apply_stop, average_range, dip_positions, target_positions, trend_positions
+
+@pytest.fixture(autouse=True)
+def approve_test_symbols(monkeypatch):
+    for s in ("SPY", "A", "B", "C"):
+        monkeypatch.setitem(APPROVED, s, "test fund")
+
 
 CFG = Config(symbols=("SPY",), strategy="trend", sma_days=5, max_position=0.95, max_exposure=0.95)
 FAST = Config(symbols=("A",), strategy="trend", sma_days=3, max_position=1.0, max_exposure=1.0)
@@ -32,15 +38,17 @@ WAVES = frame([100, 101, 103, 99, 95, 97, 104, 108, 103, 96, 90, 99, 107, 111])
 
 
 class FakeBroker:
-    def __init__(self, prices=UP, equity=1000, cash=1000, peak=1000, positions=None, pending=(), last=None):
+    def __init__(self, prices=UP, equity=1000, cash=1000, peak=1000, positions=None, pending=(), last=None, new=()):
         self.data, self.peak, self.pos, self.pending = prices, peak, positions or {}, set(pending)
         self.acct = {"equity": str(equity), "cash": str(cash), "last_equity": str(last or equity)}
-        self.sent = []
+        self.sent, self.new, self.locked = [], set(new), False
 
     def account(self): return self.acct
     def positions(self): return self.pos
     def open_order_symbols(self): return self.pending
     def peak_equity(self): return self.peak
+    def unsettled(self, now): return self.new
+    def forbid_borrowing(self): self.locked = True
     def prices(self, symbol, start): return self.data
     def buy(self, *a): self.sent.append(("buy", *a))
     def sell_all(self, s): self.sent.append(("sell", s))
@@ -191,10 +199,10 @@ def test_orders_only_sent_with_execute(monkeypatch):
     fake.data.index = pd.bdate_range(end=pd.Timestamp.now().normalize(), periods=len(fake.data))
     monkeypatch.setitem(PROFILES, "slow", CFG)
     monkeypatch.setattr("tradebot.run.PaperBroker.from_env", classmethod(lambda cls: fake))
-    main(["--profile", "slow"])
-    assert fake.sent == []
-    main(["--profile", "slow", "--execute"])
-    assert fake.sent == [("sell", "SPY")]
+    main([])
+    assert fake.sent == [] and not fake.locked
+    main(["--execute"])
+    assert fake.sent == [("sell", "SPY")] and fake.locked
 
 
 def test_both_profiles_can_buy_every_fund_within_the_same_total():
@@ -203,7 +211,39 @@ def test_both_profiles_can_buy_every_fund_within_the_same_total():
     assert short.max_exposure == slow.max_exposure == 0.20
     prices = frame(range(100, 400))
     orders, _ = decide(FakeBroker(prices), slow, NOW)
-    assert [o[2] for o in orders] == pytest.approx([50] * 4)
+    assert [o[2] for o in orders] == pytest.approx([100, 100])
+
+
+# --- only real shares, paid for in full
+
+def test_only_approved_funds_are_configured_and_traded(monkeypatch):
+    monkeypatch.delitem(APPROVED, "SPY")
+    assert all(s in ("SPUS", "HLAL") for p in PROFILES.values() for s in p.symbols)
+    with pytest.raises(RuntimeError, match="approved"):
+        decide(FakeBroker(), CFG, NOW)
+
+
+def test_refuses_leverage_debt_and_short_positions():
+    with pytest.raises(ValueError):
+        Config(max_exposure=1.5)
+    with pytest.raises(RuntimeError, match="owes"):
+        decide(FakeBroker(cash=-1), CFG, NOW)
+    with pytest.raises(RuntimeError, match="short"):
+        decide(FakeBroker(positions={"X": -100}), CFG, NOW)
+
+
+def test_shares_are_not_sold_before_they_settle():
+    held = {"SPY": 200}
+    assert decide(FakeBroker(DOWN, positions=held, new=["SPY"]), CFG, NOW)[0] == []
+    assert decide(FakeBroker(DOWN, positions=held, new=["SPY"], equity=700), CFG, NOW)[0] == []
+    assert decide(FakeBroker(DOWN, positions=held), CFG, NOW)[0] == [("sell", "SPY")]
+
+
+def test_backtest_holds_until_settlement():
+    # Buy signal on day 4, filled on day 5, which also turns the signal off.
+    prices = frame([100, 100, 100, 110, 80, 70, 60])
+    curve, gains, _ = simulate({"A": prices}, Config(**{**FAST.__dict__, "max_drawdown": 1.0}), 0, "2000")
+    assert gains == [pytest.approx(70 / 110 - 1)]  # sold at the day 7 open, not day 6 (80)
 
 
 # --- broker client
@@ -261,3 +301,25 @@ def test_a_buy_is_not_resent_when_its_fate_is_unknown(monkeypatch):
     with pytest.raises(RuntimeError, match="cannot tell"):
         b.buy("SPY", 10, "id1")
     assert sum(m == "POST" for m, _, _ in calls) == 1
+
+
+def test_borrowing_is_switched_off_or_nothing_is_traded(monkeypatch):
+    good = {"max_margin_multiplier": "1", "no_shorting": True, "max_options_trading_level": 0}
+    b, calls = client(monkeypatch, Reply(200, good))
+    b.forbid_borrowing()
+    assert calls[0][0] == "PATCH" and calls[0][2]["json"] == good
+    for bad in ({**good, "max_margin_multiplier": "4"}, {**good, "no_shorting": False}, {}):
+        b, _ = client(monkeypatch, Reply(200, bad))
+        with pytest.raises(RuntimeError, match="not trading"):
+            b.forbid_borrowing()
+
+
+def test_unsettled_means_bought_in_the_latest_session(monkeypatch):
+    # Run on a Monday holiday: Friday is still the latest session.
+    calendar = [{"date": "2026-01-15"}, {"date": "2026-01-16"}]
+    orders = [{"symbol": "NEW", "side": "buy", "filled_at": "2026-01-16T14:30:01Z"},
+              {"symbol": "OLD", "side": "buy", "filled_at": "2026-01-15T14:30:01Z"},
+              {"symbol": "SOLD", "side": "sell", "filled_at": "2026-01-16T14:30:01Z"},
+              {"symbol": "WAIT", "side": "buy", "filled_at": None}]
+    b, _ = client(monkeypatch, Reply(200, calendar), Reply(200, orders))
+    assert b.unsettled(datetime(2026, 1, 19, 18, 0, tzinfo=NEW_YORK)) == {"NEW"}

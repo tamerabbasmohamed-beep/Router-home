@@ -2,12 +2,20 @@
 from dataclasses import dataclass, replace
 
 
+# The only things the bot may ever buy: US stock funds screened for Sharia compliance by
+# their own Sharia advisers. Real fund shares, no forex, CFDs, options or leveraged funds.
+APPROVED = {
+    "SPUS": "SP Funds S&P 500 Sharia Industry Exclusions ETF",
+    "HLAL": "Wahed FTSE USA Shariah ETF",
+}
+
+
 @dataclass(frozen=True)
 class Config:
-    symbols: tuple[str, ...] = ("SPY", "QQQ", "IWM", "DIA")  # broad US index funds
-    # "dip":   short trades of a few days: buy a sharp drop inside an uptrend, sell the bounce
+    symbols: tuple[str, ...] = ("SPUS", "HLAL")
     # "trend": slow trades of weeks or months: hold while the price is above its average
-    strategy: str = "dip"
+    # "dip":   short trades of a few days: buy a sharp drop inside an uptrend, sell the bounce
+    strategy: str = "trend"
     sma_days: int = 200          # trend = average close of the last 200 trading days
     rsi_buy: float = 10.0        # dip: buy when the 2-day RSI (0-100) falls below this
     exit_days: int = 5           # dip: sell when the price is back above its 5-day average
@@ -23,12 +31,16 @@ class Config:
     max_data_age_days: int = 5   # refuse to trade on prices older than this
     min_order_usd: float = 10.0
 
+    def __post_init__(self):
+        if not 0 < self.max_position <= 1 or not 0 < self.max_exposure <= 1:
+            raise ValueError("the bot may not invest more than the account holds")
+
 
 CONFIG = Config()
 
-# Two bots to compare side by side, each on its own paper account. Both may invest
-# at most 20% in total, so the difference comes from the rules, not from the size.
+# "slow" is the bot's main way of trading: few trades, small amounts. "short" is kept
+# for comparison in the backtest and only trades if asked for with --profile short.
 PROFILES = {
-    "short": CONFIG,
-    "slow": replace(CONFIG, strategy="trend", max_position=0.05),
+    "slow": CONFIG,
+    "short": replace(CONFIG, strategy="dip"),
 }
