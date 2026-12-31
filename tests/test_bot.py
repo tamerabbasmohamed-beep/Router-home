@@ -43,12 +43,14 @@ class FakeBroker:
         self.data, self.peak, self.pos, self.pending = prices, peak, positions or {}, set(pending)
         self.acct = {"equity": str(equity), "cash": str(cash), "last_equity": str(last or equity)}
         self.sent, self.new, self.locked, self.failed = [], set(new), False, []
+        self.arriving = 0
 
     def account(self): return self.acct
     def positions(self): return self.pos
     def open_order_symbols(self): return self.pending
     def peak_equity(self): return self.peak
     def unsettled(self, now): return self.new
+    def unsettled_cash(self, now): return self.arriving
     def forbid_borrowing(self): self.locked = True
     def prices(self, symbol, start): return self.data
     def buy(self, *a): self.sent.append(("buy", *a))
@@ -211,10 +213,10 @@ def test_orders_only_sent_with_execute(monkeypatch):
 def test_both_profiles_can_buy_every_fund_within_the_same_total():
     short, slow = PROFILES["short"], PROFILES["slow"]
     assert (short.strategy, slow.strategy) == ("dip", "core")
-    assert short.max_exposure == slow.max_exposure == 0.30
+    assert short.max_exposure == slow.max_exposure == 1.0
     prices = frame(range(100, 400))
     orders, _ = decide(FakeBroker(prices), slow, NOW)
-    assert [o[2] for o in orders] == pytest.approx([150, 150])
+    assert [o[2] for o in orders] == pytest.approx([500, 500])
 
 
 # --- the bot's own rules: half always in, half with the trend, smaller when prices swing
@@ -283,6 +285,12 @@ def test_a_refused_order_does_not_stop_the_others_but_fails_the_run(monkeypatch)
     with pytest.raises(SystemExit, match="403 refused"):
         main(["--execute"])
     assert [o[1] for o in fake.sent] == ["HLAL"]
+    lost = FakeBroker(fake.data, equity=790, positions={"SPUS": 700})
+    monkeypatch.setattr("tradebot.run.PaperBroker.from_env", classmethod(lambda cls: lost))
+    with pytest.raises(SystemExit, match="LOSS LIMIT"):
+        main(["--execute"])
+    assert lost.sent == [("sell", "SPUS")]
+    monkeypatch.setattr("tradebot.run.PaperBroker.from_env", classmethod(lambda cls: fake))
     fake.buy, fake.failed = ok, ["buy SPUS rejected"]
     with pytest.raises(SystemExit, match="did not go through"):
         main(["--execute"])
@@ -311,6 +319,25 @@ def test_shares_are_not_sold_before_they_settle():
     assert decide(FakeBroker(DOWN, positions=held, new=["SPY"]), CFG, NOW)[0] == []
     assert decide(FakeBroker(DOWN, positions=held, new=["SPY"], equity=700), CFG, NOW)[0] == []
     assert decide(FakeBroker(DOWN, positions=held), CFG, NOW)[0] == [("sell", "SPY")]
+
+
+def test_sale_money_is_not_spent_before_it_arrives():
+    broker = FakeBroker(cash=300)
+    broker.arriving = 250
+    assert decide(broker, CFG, NOW)[0][0][2] == pytest.approx(50)
+    broker.arriving = 300
+    assert decide(broker, CFG, NOW)[0] == []
+
+
+def test_backtest_waits_for_sale_money():
+    # A is sold on the morning B's buy signal can first fill, so B is bought two mornings later.
+    a = frame([100, 100, 100, 110, 110, 110, 80, 80, 80, 80, 80])
+    b = frame([100, 100, 100, 100, 100, 100, 110, 120, 130, 140, 150])
+    cfg = Config(symbols=("A", "B"), strategy="trend", rebalance_step=0, sma_days=3, max_position=1.0,
+                 max_exposure=1.0, max_drawdown=1.0, max_daily_loss=1.0)
+    curve, _, _ = simulate({"A": a, "B": b}, cfg, 0, "2000")
+    assert curve.iloc[8] == curve.iloc[7]                                # still waiting
+    assert curve.iloc[-1] / curve.iloc[8] == pytest.approx(150 / 130)     # bought at the day-10 open
 
 
 def test_backtest_holds_until_settlement():
@@ -409,3 +436,12 @@ def test_failed_orders_are_reported_once(monkeypatch):
               order("OLDER", "canceled", "2026-01-14T22:30:00Z")]
     b, _ = client(monkeypatch, Reply(200, calendar), Reply(200, orders))
     assert b.failed_orders(datetime(2026, 1, 16, 18, 0, tzinfo=NEW_YORK)) == ["buy LAST rejected"]
+
+
+def test_unsettled_cash_counts_only_the_latest_sales(monkeypatch):
+    calendar = [{"date": "2026-01-15"}, {"date": "2026-01-16"}]
+    def order(side, day):
+        return {"side": side, "filled_at": f"2026-01-{day}T14:30:01Z", "filled_qty": "2", "filled_avg_price": "50.5"}
+    b, _ = client(monkeypatch, Reply(200, calendar),
+                  Reply(200, [order("sell", 16), order("sell", 15), order("buy", 16)]))
+    assert b.unsettled_cash(datetime(2026, 1, 16, 18, 0, tzinfo=NEW_YORK)) == 101

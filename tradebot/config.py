@@ -29,8 +29,8 @@ class Config:
                                  # 0 = only buy and sell whole positions
 
     # Risk limits, as shares of the account
-    max_position: float = 0.15   # in one fund
-    max_exposure: float = 0.30   # in all funds together
+    max_position: float = 0.50   # in one fund
+    max_exposure: float = 1.00   # in all funds together
     stop_atr: float = 0.0        # sell a trade that closes this many average daily ranges below
                                  # its entry; 0 = off
     max_daily_loss: float = 0.02  # no new buys after a day that loses this much

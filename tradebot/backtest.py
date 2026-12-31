@@ -48,24 +48,27 @@ def simulate(prices: dict[str, pd.DataFrame], cfg: Config, cost: float, start: s
     shares, spent, bought = [0.0] * n, [0.0] * n, [0] * n
     cash = equity = peak = 1.0
     halted, pause_buys, gains, curve = None, False, [], [1.0]
+    sold_before = 0.0  # proceeds of the previous morning's sales: not spendable yet
     for t in range(1, len(signal)):
         values = [shares[k] * closes[t - 1][k] for k in range(n)]
         change = [-values[k] if halted else order_size(want[t - 1][k], values[k], equity, cfg) for k in range(n)]
+        sold = 0.0
         for k in range(n):
             if shares[k] and change[k] < 0 and bought[k] < t - 1:  # settled first
                 part = 1.0 if change[k] <= -values[k] else min(1.0, -change[k] / opens[t][k] / shares[k])
                 proceeds = part * shares[k] * opens[t][k] * (1 - cost)
                 gains.append(proceeds / (part * spent[k]) - 1)
-                cash += proceeds
+                cash, sold = cash + proceeds, sold + proceeds
                 shares[k], spent[k] = shares[k] * (1 - part), spent[k] * (1 - part)
         if not halted and not pause_buys:
             invested = sum(shares[k] * closes[t - 1][k] for k in range(n))
             for k in range(n):
-                usd = min(change[k], cfg.max_exposure * equity - invested, cash)
+                usd = min(change[k], cfg.max_exposure * equity - invested, cash - sold - sold_before)
                 if usd > 1e-9:
                     shares[k] += usd * (1 - cost) / opens[t][k]
                     spent[k], bought[k] = spent[k] + usd, t
                     cash, invested = cash - usd, invested + usd
+        sold_before = sold
         new = cash + sum(shares[k] * closes[t][k] for k in range(n))
         pause_buys = new <= equity * (1 - cfg.max_daily_loss)
         equity, peak = new, max(peak, new)
@@ -87,14 +90,13 @@ def stats(curve: pd.Series) -> dict:
 def scenarios(symbols: tuple[str, ...]) -> dict[str, Config]:
     size = dict(symbols=symbols, max_position=PROFILES["slow"].max_exposure / len(symbols))
     slow, trend, short = (replace(PROFILES[p], **size) for p in ("slow", "trend", "short"))
-    whole = dict(max_position=1 / len(symbols), max_exposure=1.0, max_drawdown=1.0)
+    third = dict(max_position=0.30 / len(symbols), max_exposure=0.30)
     return {
-        "the bot, invests up to 30%": slow,
-        "the bot, whole account": replace(slow, **whole),
-        "trend only, 30%": trend,
-        "trend only, whole account": replace(trend, **whole),
-        "short, 30%": short,
-        "short, whole account": replace(short, **whole),
+        "the bot": slow,
+        "the bot, without the loss limit": replace(slow, max_drawdown=1.0),
+        "the bot, invests up to 30%": replace(slow, **third),
+        "trend only, no loss limit": replace(trend, max_drawdown=1.0),
+        "short, no loss limit": replace(short, max_drawdown=1.0),
     }
 
 

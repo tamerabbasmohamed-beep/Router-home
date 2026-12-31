@@ -68,6 +68,12 @@ class PaperBroker:
         return {o["symbol"] for o in orders if o["side"] == "buy" and o.get("filled_at")
                 and _new_york_date(o["filled_at"]) >= dates[-1]}
 
+    def unsettled_cash(self, now: datetime) -> float:
+        """Money from sales in the latest session. It is in the balance but not received yet."""
+        dates, orders = self._recent(now)
+        return sum(float(o["filled_qty"]) * float(o["filled_avg_price"]) for o in orders
+                   if o["side"] == "sell" and o.get("filled_at") and _new_york_date(o["filled_at"]) >= dates[-1])
+
     def failed_orders(self, now: datetime) -> list[str]:
         """Orders sent since the evening before the latest session that never filled."""
         dates, orders = self._recent(now)

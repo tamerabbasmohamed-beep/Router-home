@@ -43,6 +43,7 @@ def decide(broker, cfg: Config, now: datetime) -> tuple[list[tuple], list[str]]:
     if any(value < 0 for value in positions.values()):
         raise RuntimeError("the account holds a short position; the bot only trades shares it owns")
     unsettled = broker.unsettled(now)
+    cash -= broker.unsettled_cash(now)  # spending it before it arrives would be borrowing
     # An order still waiting may be a buy, so count it as a full position.
     invested = sum(positions.values()) + sum(cfg.max_position * equity for s in pending if s not in positions)
     start = (now - timedelta(days=cfg.sma_days * 4)).date().isoformat()
@@ -110,6 +111,7 @@ def main(argv=None) -> None:
     # One refused order must not hold back the others, but the run ends as failed so that
     # the workflow tells the owner.
     problems = [f"yesterday's order did not go through: {o}" for o in broker.failed_orders(now)]
+    problems += [line for line in report if line.startswith("LOSS LIMIT HIT") and orders]
     send = {"buy": broker.buy, "trim": broker.sell_part, "sell": broker.sell_all}
     for side, symbol, *rest in orders:
         try:
