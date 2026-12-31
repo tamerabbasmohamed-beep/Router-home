@@ -9,7 +9,7 @@ from dataclasses import replace
 import pandas as pd
 import requests
 
-from .config import CONFIG, Config
+from .config import CONFIG, PROFILES, Config
 from .strategy import target_positions
 
 URL = "https://query1.finance.yahoo.com/v8/finance/chart/{}"
@@ -93,7 +93,8 @@ def scenarios() -> dict[str, Config]:
         "+ 4 funds, 5% each, 20% total": replace(four, max_position=0.05),
         "+ 4 funds, 10% each, 20% total": replace(four, max_position=0.10),
         "+ 4 funds, 10% each, 40% total": replace(four, max_position=0.10, max_exposure=0.40),
-        "BOT AS CONFIGURED": CONFIG,
+        "BOT, short profile": PROFILES["short"],
+        "BOT, slow profile": PROFILES["slow"],
         "whole account, dip": whole,
         "whole account, dip, stop 1.5": replace(whole, stop_atr=1.5),
         "whole account, dip, stop 3": replace(whole, stop_atr=3.0),

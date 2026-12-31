@@ -6,7 +6,7 @@ import requests
 
 from tradebot import broker as broker_mod
 from tradebot.backtest import parse_prices, simulate
-from tradebot.config import Config
+from tradebot.config import PROFILES, Config
 from tradebot.run import NEW_YORK, decide, finished_days, main
 from tradebot.strategy import apply_stop, average_range, dip_positions, target_positions, trend_positions
 
@@ -189,12 +189,21 @@ def test_unfinished_day_is_ignored():
 def test_orders_only_sent_with_execute(monkeypatch):
     fake = FakeBroker(DOWN.copy(), positions={"SPY": 100})
     fake.data.index = pd.bdate_range(end=pd.Timestamp.now().normalize(), periods=len(fake.data))
-    monkeypatch.setattr("tradebot.run.CONFIG", CFG)
+    monkeypatch.setitem(PROFILES, "slow", CFG)
     monkeypatch.setattr("tradebot.run.PaperBroker.from_env", classmethod(lambda cls: fake))
-    main([])
+    main(["--profile", "slow"])
     assert fake.sent == []
-    main(["--execute"])
+    main(["--profile", "slow", "--execute"])
     assert fake.sent == [("sell", "SPY")]
+
+
+def test_both_profiles_can_buy_every_fund_within_the_same_total():
+    short, slow = PROFILES["short"], PROFILES["slow"]
+    assert (short.strategy, slow.strategy) == ("dip", "trend")
+    assert short.max_exposure == slow.max_exposure == 0.20
+    prices = frame(range(100, 400))
+    orders, _ = decide(FakeBroker(prices), slow, NOW)
+    assert [o[2] for o in orders] == pytest.approx([50] * 4)
 
 
 # --- broker client

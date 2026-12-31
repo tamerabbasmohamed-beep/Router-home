@@ -1,5 +1,5 @@
 """All the rules the bot follows. Change numbers here, then re-run the backtest."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 @dataclass(frozen=True)
@@ -25,3 +25,10 @@ class Config:
 
 
 CONFIG = Config()
+
+# Two bots to compare side by side, each on its own paper account. Both may invest
+# at most 20% in total, so the difference comes from the rules, not from the size.
+PROFILES = {
+    "short": CONFIG,
+    "slow": replace(CONFIG, strategy="trend", max_position=0.05),
+}

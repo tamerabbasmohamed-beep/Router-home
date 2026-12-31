@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from .broker import PaperBroker
-from .config import CONFIG, Config
+from .config import PROFILES, Config
 from .strategy import analyse
 
 NEW_YORK = ZoneInfo("America/New_York")
@@ -78,9 +78,11 @@ def decide(broker, cfg: Config, now: datetime) -> tuple[list[tuple], list[str]]:
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--execute", action="store_true", help="send the orders to the paper account")
+    p.add_argument("--profile", choices=PROFILES, default="short", help="which set of rules to follow")
     args = p.parse_args(argv)
     broker = PaperBroker.from_env()
-    orders, report = decide(broker, CONFIG, datetime.now(NEW_YORK))
+    orders, report = decide(broker, PROFILES[args.profile], datetime.now(NEW_YORK))
+    print(f"rules: {args.profile}")
     print("\n".join(report))
     if not args.execute:
         print("analysis only, no orders sent")
