@@ -10,7 +10,7 @@ import pandas as pd
 import requests
 
 from .config import APPROVED, PROFILES, Config
-from .strategy import target_positions
+from .strategy import order_size, target_positions
 
 URL = "https://query1.finance.yahoo.com/v8/finance/chart/{}"
 
@@ -33,7 +33,7 @@ def parse_prices(payload: dict) -> pd.DataFrame:
 
 
 def simulate(prices: dict[str, pd.DataFrame], cfg: Config, cost: float, start: str, end: str | None = None):
-    """Return (equity curve, gain of each closed trade after costs, loss-limit date or None).
+    """Return (equity curve, gain of each sale after costs, loss-limit date or None).
 
     Decisions use one day's close and fill at the next day's open, like the bot, and shares
     are held until they settle.
@@ -49,19 +49,23 @@ def simulate(prices: dict[str, pd.DataFrame], cfg: Config, cost: float, start: s
     cash = equity = peak = 1.0
     halted, pause_buys, gains, curve = None, False, [], [1.0]
     for t in range(1, len(signal)):
+        values = [shares[k] * closes[t - 1][k] for k in range(n)]
+        change = [-values[k] if halted else order_size(want[t - 1][k], values[k], equity, cfg) for k in range(n)]
         for k in range(n):
-            if shares[k] and bought[k] < t - 1 and (halted or not want[t - 1][k]):  # settled first
-                proceeds = shares[k] * opens[t][k] * (1 - cost)
-                gains.append(proceeds / spent[k] - 1)
-                cash, shares[k] = cash + proceeds, 0.0
+            if shares[k] and change[k] < 0 and bought[k] < t - 1:  # settled first
+                part = 1.0 if change[k] <= -values[k] else min(1.0, -change[k] / opens[t][k] / shares[k])
+                proceeds = part * shares[k] * opens[t][k] * (1 - cost)
+                gains.append(proceeds / (part * spent[k]) - 1)
+                cash += proceeds
+                shares[k], spent[k] = shares[k] * (1 - part), spent[k] * (1 - part)
         if not halted and not pause_buys:
             invested = sum(shares[k] * closes[t - 1][k] for k in range(n))
             for k in range(n):
-                if want[t - 1][k] and not shares[k]:
-                    usd = min(cfg.max_position * equity, cfg.max_exposure * equity - invested, cash)
-                    if usd > 1e-9:
-                        shares[k], spent[k], bought[k] = usd * (1 - cost) / opens[t][k], usd, t
-                        cash, invested = cash - usd, invested + usd
+                usd = min(change[k], cfg.max_exposure * equity - invested, cash)
+                if usd > 1e-9:
+                    shares[k] += usd * (1 - cost) / opens[t][k]
+                    spent[k], bought[k] = spent[k] + usd, t
+                    cash, invested = cash - usd, invested + usd
         new = cash + sum(shares[k] * closes[t][k] for k in range(n))
         pause_buys = new <= equity * (1 - cfg.max_daily_loss)
         equity, peak = new, max(peak, new)
@@ -81,15 +85,15 @@ def stats(curve: pd.Series) -> dict:
 
 
 def scenarios(symbols: tuple[str, ...]) -> dict[str, Config]:
-    size = dict(symbols=symbols, max_position=0.20 / len(symbols))
-    slow, short = replace(PROFILES["slow"], **size), replace(PROFILES["short"], **size)
+    size = dict(symbols=symbols, max_position=PROFILES["slow"].max_exposure / len(symbols))
+    slow, trend, short = (replace(PROFILES[p], **size) for p in ("slow", "trend", "short"))
     whole = dict(max_position=1 / len(symbols), max_exposure=1.0, max_drawdown=1.0)
     return {
-        "slow (the bot), invests 20%": slow,
-        "slow, stop at 3 daily ranges": replace(slow, stop_atr=3.0),
-        "slow, whole account": replace(slow, **whole),
-        "short, invests 20%": short,
-        "short, stop at 3 daily ranges": replace(short, stop_atr=3.0),
+        "the bot, invests up to 30%": slow,
+        "the bot, whole account": replace(slow, **whole),
+        "trend only, 30%": trend,
+        "trend only, whole account": replace(trend, **whole),
+        "short, 30%": short,
         "short, whole account": replace(short, **whole),
     }
 
@@ -105,7 +109,7 @@ def main(argv=None) -> None:
         prices = {s: load_prices(s) for s in symbols}
         start = max(df.index[200] for df in prices.values()).date().isoformat()
         print(f"\n{' + '.join(symbols)}, {start} to {min(df.index[-1] for df in prices.values()).date()}")
-        print(f"{'':<34}{'per year':>9}{'worst fall':>11}{'trades/yr':>10}{'wins':>6}{'worst trade':>12}{'2x cost':>9}")
+        print(f"{'':<34}{'per year':>9}{'worst fall':>11}{'sales/yr':>10}{'wins':>6}{'worst trade':>12}{'2x cost':>9}")
         for s, df in prices.items():
             r = stats(df["close"].loc[start:])
             print(f"{'buy and hold ' + s:<34}{r['cagr']:>9.1%}{r['max_dd']:>11.1%}")

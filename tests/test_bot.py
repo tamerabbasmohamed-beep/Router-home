@@ -8,7 +8,8 @@ from tradebot import broker as broker_mod
 from tradebot.backtest import parse_prices, simulate
 from tradebot.config import APPROVED, PROFILES, Config
 from tradebot.run import NEW_YORK, decide, finished_days, main
-from tradebot.strategy import apply_stop, average_range, dip_positions, target_positions, trend_positions
+from tradebot.strategy import (apply_stop, average_range, calm_share, dip_positions, order_size, target_positions,
+                               trend_positions)
 
 @pytest.fixture(autouse=True)
 def approve_test_symbols(monkeypatch):
@@ -16,8 +17,8 @@ def approve_test_symbols(monkeypatch):
         monkeypatch.setitem(APPROVED, s, "test fund")
 
 
-CFG = Config(symbols=("SPY",), strategy="trend", sma_days=5, max_position=0.95, max_exposure=0.95)
-FAST = Config(symbols=("A",), strategy="trend", sma_days=3, max_position=1.0, max_exposure=1.0)
+CFG = Config(symbols=("SPY",), strategy="trend", rebalance_step=0, sma_days=5, max_position=0.95, max_exposure=0.95)
+FAST = Config(symbols=("A",), strategy="trend", rebalance_step=0, sma_days=3, max_position=1.0, max_exposure=1.0)
 NOW = datetime(2026, 3, 13, 18, 0, tzinfo=NEW_YORK)  # Friday, after the close
 
 
@@ -41,7 +42,7 @@ class FakeBroker:
     def __init__(self, prices=UP, equity=1000, cash=1000, peak=1000, positions=None, pending=(), last=None, new=()):
         self.data, self.peak, self.pos, self.pending = prices, peak, positions or {}, set(pending)
         self.acct = {"equity": str(equity), "cash": str(cash), "last_equity": str(last or equity)}
-        self.sent, self.new, self.locked = [], set(new), False
+        self.sent, self.new, self.locked, self.failed = [], set(new), False, []
 
     def account(self): return self.acct
     def positions(self): return self.pos
@@ -52,14 +53,16 @@ class FakeBroker:
     def prices(self, symbol, start): return self.data
     def buy(self, *a): self.sent.append(("buy", *a))
     def sell_all(self, s): self.sent.append(("sell", s))
+    def sell_part(self, *a): self.sent.append(("trim", *a))
+    def failed_orders(self, now): return self.failed
 
 
 # --- strategy
 
 @pytest.mark.parametrize("cfg", [
-    Config(strategy="trend", sma_days=3),
-    Config(strategy="trend", sma_days=3, stop_atr=0.5),
-    Config(strategy="dip", sma_days=6, rsi_buy=60, exit_days=3),
+    Config(strategy="trend", rebalance_step=0, sma_days=3),
+    Config(strategy="trend", rebalance_step=0, sma_days=3, stop_atr=0.5),
+    Config(strategy="dip", rebalance_step=0, sma_days=6, rsi_buy=60, exit_days=3),
 ])
 def test_signal_uses_no_future_data(cfg):
     full = target_positions(WAVES, cfg)
@@ -119,7 +122,7 @@ def test_backtest_loss_limit_sells_and_never_rebuys():
 
 
 def test_backtest_respects_total_exposure():
-    cfg = Config(symbols=("A", "B", "C"), strategy="trend", sma_days=3, max_position=0.1, max_exposure=0.25)
+    cfg = Config(symbols=("A", "B", "C"), strategy="trend", rebalance_step=0, sma_days=3, max_position=0.1, max_exposure=0.25)
     prices = {s: frame([100, 100, 100, 110, 110, 0.001]) for s in cfg.symbols}
     curve, _, _ = simulate(prices, cfg, 0, "2000")
     assert curve.iloc[-1] == pytest.approx(0.75, abs=1e-4)  # everything invested was lost, no more
@@ -128,7 +131,7 @@ def test_backtest_respects_total_exposure():
 def test_backtest_pauses_buying_after_a_bad_day():
     a = frame([100, 100, 100, 110, 110, 90, 90, 90])   # bought, then falls hard on day 6
     b = frame([100, 100, 100, 100, 100, 110, 120, 130])  # signals on that same day
-    cfg = Config(symbols=("A", "B"), strategy="trend", sma_days=3, max_position=0.5, max_exposure=1.0)
+    cfg = Config(symbols=("A", "B"), strategy="trend", rebalance_step=0, sma_days=3, max_position=0.5, max_exposure=1.0)
     free, _, _ = simulate({"A": a, "B": b}, Config(**{**cfg.__dict__, "max_daily_loss": 1.0}), 0, "2000")
     held_back, _, _ = simulate({"A": a, "B": b}, cfg, 0, "2000")
     assert free.iloc[6] > held_back.iloc[6]      # not bought the next morning
@@ -152,7 +155,7 @@ def test_buys_in_uptrend_within_limits():
 
 
 def test_total_exposure_is_shared_between_funds():
-    cfg = Config(symbols=("A", "B", "C"), strategy="trend", sma_days=5, max_position=0.10, max_exposure=0.25)
+    cfg = Config(symbols=("A", "B", "C"), strategy="trend", rebalance_step=0, sma_days=5, max_position=0.10, max_exposure=0.25)
     assert [o[2] for o in decide(FakeBroker(), cfg, NOW)[0]] == pytest.approx([100, 100, 50])
     # Money already in another fund, or in an order still waiting, counts too.
     assert [o[2] for o in decide(FakeBroker(positions={"X": 200}), cfg, NOW)[0]] == pytest.approx([50])
@@ -207,11 +210,82 @@ def test_orders_only_sent_with_execute(monkeypatch):
 
 def test_both_profiles_can_buy_every_fund_within_the_same_total():
     short, slow = PROFILES["short"], PROFILES["slow"]
-    assert (short.strategy, slow.strategy) == ("dip", "trend")
-    assert short.max_exposure == slow.max_exposure == 0.20
+    assert (short.strategy, slow.strategy) == ("dip", "core")
+    assert short.max_exposure == slow.max_exposure == 0.30
     prices = frame(range(100, 400))
     orders, _ = decide(FakeBroker(prices), slow, NOW)
-    assert [o[2] for o in orders] == pytest.approx([100, 100])
+    assert [o[2] for o in orders] == pytest.approx([150, 150])
+
+
+# --- the bot's own rules: half always in, half with the trend, smaller when prices swing
+
+CORE = Config(symbols=("SPY",), sma_days=5, vol_days=3, max_position=0.5, max_exposure=0.5)
+
+
+def test_core_keeps_half_below_the_average_and_never_looks_ahead():
+    calm = Config(sma_days=5, vol_days=3, vol_target=100.0)
+    assert target_positions(UP, calm).iloc[-1] == 1.0
+    assert target_positions(DOWN, calm).iloc[-1] == 0.5
+    cfg = Config(sma_days=3, vol_days=3)
+    full = target_positions(WAVES, cfg)
+    for i in range(1, len(WAVES) + 1):
+        assert target_positions(WAVES.iloc[:i], cfg).iloc[-1] == pytest.approx(full.iloc[i - 1])
+    assert full.between(0, 1).all()
+
+
+def test_wild_prices_shrink_the_position():
+    wild = series([100, 110, 100, 110, 100, 110])
+    swings = wild.pct_change().iloc[-3:].std() * 252 ** 0.5
+    assert calm_share(wild, 0.10, 3).iloc[-1] == pytest.approx(0.10 / swings)
+    assert calm_share(UP["close"], 100.0, 3).iloc[-1] == 1.0  # calm never means borrowing
+
+
+def test_small_drift_is_left_alone():
+    cfg = Config(max_position=0.15, max_exposure=0.30, rebalance_step=0.10)  # step = $15 of $1000
+    assert order_size(1.0, 140, 1000, cfg) == 0
+    assert order_size(1.0, 130, 1000, cfg) == pytest.approx(20)
+    assert order_size(0.5, 100, 1000, cfg) == pytest.approx(-25)
+    assert order_size(0.0, 100, 1000, cfg) == -100
+    assert order_size(0.5, 0, 1000, cfg) == pytest.approx(75)
+
+
+def test_daily_run_buys_more_or_sells_part():
+    calm = Config(**{**CORE.__dict__, "vol_target": 100.0})
+    assert decide(FakeBroker(positions={"SPY": 300}), calm, NOW)[0] == [
+        ("buy", "SPY", pytest.approx(200), "SPY-2026-03-13-buy")]
+    down = decide(FakeBroker(DOWN, positions={"SPY": 400}), calm, NOW)[0]
+    assert down == [("trim", "SPY", pytest.approx(150), "SPY-2026-03-13-trim")]
+    # Shares bought this morning are not ours yet, so not even part of them is sold.
+    assert decide(FakeBroker(DOWN, positions={"SPY": 400}, new=["SPY"]), calm, NOW)[0] == []
+
+
+def test_backtest_sells_part_when_the_trend_breaks():
+    calm = Config(symbols=("A",), sma_days=3, vol_days=2, vol_target=100.0, max_position=1.0,
+                  max_exposure=1.0, max_drawdown=1.0, max_daily_loss=1.0)
+    prices = frame([100, 101, 103, 106, 110, 90, 90, 90])
+    curve, gains, _ = simulate({"A": prices}, calm, 0, "2000")
+    assert len(gains) == 1                          # half sold after the fall, half kept
+    prices.iloc[-1, 3] = 45.0
+    after, _, _ = simulate({"A": prices}, calm, 0, "2000")
+    assert after.iloc[-1] / curve.iloc[-1] == pytest.approx(0.75, abs=0.01)
+
+
+def test_a_refused_order_does_not_stop_the_others_but_fails_the_run(monkeypatch):
+    fake = FakeBroker(frame(range(100, 400)))
+    fake.data.index = pd.bdate_range(end=pd.Timestamp.now().normalize(), periods=300)
+    ok = fake.buy
+    def buy(symbol, *a):
+        if symbol == "SPUS":
+            raise RuntimeError("403 refused")
+        ok(symbol, *a)
+    fake.buy = buy
+    monkeypatch.setattr("tradebot.run.PaperBroker.from_env", classmethod(lambda cls: fake))
+    with pytest.raises(SystemExit, match="403 refused"):
+        main(["--execute"])
+    assert [o[1] for o in fake.sent] == ["HLAL"]
+    fake.buy, fake.failed = ok, ["buy SPUS rejected"]
+    with pytest.raises(SystemExit, match="did not go through"):
+        main(["--execute"])
 
 
 # --- only real shares, paid for in full
@@ -275,9 +349,11 @@ def test_client_only_talks_to_paper_account(monkeypatch):
     monkeypatch.setenv("APCA_API_BASE_URL", "https://api.alpaca.markets")
     b, calls = client(monkeypatch)
     b.buy("SPY", 12.345, "id1")
+    b.sell_part("SPY", 5, "id2")
     b.sell_all("SPY")
     assert all(url.startswith("https://paper-api.alpaca.markets/") for _, url, _ in calls)
     assert calls[0][2]["json"]["time_in_force"] == "day"
+    assert [c[2]["json"]["side"] for c in calls[:2]] == ["buy", "sell"]
 
 
 def test_reads_are_retried(monkeypatch):
@@ -323,3 +399,13 @@ def test_unsettled_means_bought_in_the_latest_session(monkeypatch):
               {"symbol": "WAIT", "side": "buy", "filled_at": None}]
     b, _ = client(monkeypatch, Reply(200, calendar), Reply(200, orders))
     assert b.unsettled(datetime(2026, 1, 19, 18, 0, tzinfo=NEW_YORK)) == {"NEW"}
+
+
+def test_failed_orders_are_reported_once(monkeypatch):
+    calendar = [{"date": d} for d in ("2026-01-14", "2026-01-15", "2026-01-16")]
+    def order(symbol, status, sent):
+        return {"symbol": symbol, "side": "buy", "status": status, "submitted_at": sent}
+    orders = [order("LAST", "rejected", "2026-01-15T22:30:00Z"), order("GOOD", "filled", "2026-01-15T22:30:00Z"),
+              order("OLDER", "canceled", "2026-01-14T22:30:00Z")]
+    b, _ = client(monkeypatch, Reply(200, calendar), Reply(200, orders))
+    assert b.failed_orders(datetime(2026, 1, 16, 18, 0, tzinfo=NEW_YORK)) == ["buy LAST rejected"]

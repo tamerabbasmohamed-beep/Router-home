@@ -10,6 +10,10 @@ PAPER_URL = "https://paper-api.alpaca.markets"  # deliberately not configurable
 DATA_URL = "https://data.alpaca.markets"
 
 
+def _new_york_date(moment: str) -> str:
+    return pd.Timestamp(moment).tz_convert("America/New_York").date().isoformat()
+
+
 class PaperBroker:
     def __init__(self, key: str, secret: str):
         self.http = requests.Session()
@@ -23,7 +27,7 @@ class PaperBroker:
         return cls(key, secret)
 
     def _call(self, method: str, url: str, **kw):
-        """Reads are retried on temporary failures. Orders are not: see buy()."""
+        """Reads are retried on temporary failures. Orders are not: see _send()."""
         for wait in (1, 2, 4, None):
             try:
                 r = self.http.request(method, url, timeout=30, **kw)
@@ -49,16 +53,27 @@ class PaperBroker:
                 or got.get("max_options_trading_level") != 0):
             raise RuntimeError("the broker did not switch off margin, short selling and options; not trading")
 
-    def unsettled(self, now: datetime) -> set[str]:
-        """Funds bought in the latest session. US shares settle one trading day later."""
+    def _recent(self, now: datetime) -> tuple[list[str], list[dict]]:
+        """Trading dates and orders of the last days."""
         week_ago = (now - timedelta(days=10)).date().isoformat()
         days = self._call("GET", f"{PAPER_URL}/v2/calendar",
                           params={"start": week_ago, "end": now.date().isoformat()})
-        latest = max(d["date"] for d in days)
         orders = self._call("GET", f"{PAPER_URL}/v2/orders", params={
             "status": "all", "after": f"{week_ago}T00:00:00Z", "limit": 500, "direction": "desc"})
+        return sorted(d["date"] for d in days), orders
+
+    def unsettled(self, now: datetime) -> set[str]:
+        """Funds bought in the latest session. US shares settle one trading day later."""
+        dates, orders = self._recent(now)
         return {o["symbol"] for o in orders if o["side"] == "buy" and o.get("filled_at")
-                and pd.Timestamp(o["filled_at"]).tz_convert("America/New_York").date().isoformat() >= latest}
+                and _new_york_date(o["filled_at"]) >= dates[-1]}
+
+    def failed_orders(self, now: datetime) -> list[str]:
+        """Orders sent since the evening before the latest session that never filled."""
+        dates, orders = self._recent(now)
+        return [f"{o['side']} {o['symbol']} {o['status']}" for o in orders
+                if o["status"] in ("rejected", "canceled", "expired", "suspended")
+                and _new_york_date(o["submitted_at"]) >= dates[-2]]
 
     def positions(self) -> dict[str, float]:
         """Dollar value of each fund held."""
@@ -99,8 +114,14 @@ class PaperBroker:
         return r.ok
 
     def buy(self, symbol: str, usd: float, order_id: str) -> None:
+        self._send(symbol, usd, order_id, "buy")
+
+    def sell_part(self, symbol: str, usd: float, order_id: str) -> None:
+        self._send(symbol, usd, order_id, "sell")
+
+    def _send(self, symbol: str, usd: float, order_id: str, side: str) -> None:
         """Send once; after a failure, resend only if the broker never received the order."""
-        order = {"symbol": symbol, "notional": f"{usd:.2f}", "side": "buy", "type": "market",
+        order = {"symbol": symbol, "notional": f"{usd:.2f}", "side": side, "type": "market",
                  "time_in_force": "day", "client_order_id": order_id}
         try:
             self._call("POST", f"{PAPER_URL}/v2/orders", json=order)

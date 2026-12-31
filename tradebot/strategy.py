@@ -1,4 +1,4 @@
-"""The two sets of trading rules. Each uses only prices up to the day it decides on."""
+"""The trading rules. Each uses only prices up to the day it decides on."""
 import pandas as pd
 
 from .config import Config
@@ -15,6 +15,24 @@ def trend_positions(close: pd.Series, sma_days: int, band: float) -> pd.Series:
     signal[close > sma * (1 + band)] = 1.0
     signal[close < sma * (1 - band)] = 0.0
     return signal.ffill().fillna(0.0).astype(int)
+
+
+def calm_share(close: pd.Series, vol_target: float, vol_days: int) -> pd.Series:
+    """1 in calm markets, less when yearly price swings exceed the target. Never above 1."""
+    swings = close.pct_change().rolling(vol_days).std() * 252 ** 0.5
+    return (vol_target / swings).clip(upper=1.0).fillna(0.0)
+
+
+def order_size(want: float, held: float, equity: float, cfg: Config) -> float:
+    """Dollars to buy (positive) or sell (negative); -held means sell everything."""
+    if not want:
+        return -held
+    goal = want * cfg.max_position * equity
+    if not held:
+        return goal
+    change = goal - held
+    enough = cfg.rebalance_step and abs(change) >= cfg.rebalance_step * cfg.max_position * equity
+    return change if enough else 0.0
 
 
 def rsi(close: pd.Series, days: int = 2) -> pd.Series:
@@ -63,7 +81,11 @@ def apply_stop(signal: pd.Series, prices: pd.DataFrame, stop_atr: float) -> pd.S
 
 
 def target_positions(prices: pd.DataFrame, cfg: Config) -> pd.Series:
-    """1 = hold, 0 = cash. prices needs open, high, low and close columns."""
+    """Share of max_position to hold, 0 to 1. prices needs open, high, low and close columns."""
+    if cfg.strategy == "core":
+        trend = trend_positions(prices["close"], cfg.sma_days, cfg.band)
+        share = cfg.core_share + (1 - cfg.core_share) * trend
+        return share * calm_share(prices["close"], cfg.vol_target, cfg.vol_days)
     if cfg.strategy == "dip":
         signal = dip_positions(prices["close"], cfg.sma_days, cfg.rsi_buy, cfg.exit_days)
     elif cfg.strategy == "trend":
@@ -85,5 +107,5 @@ def analyse(prices: pd.DataFrame, cfg: Config) -> dict:
         "average": sma,
         "distance": price / sma - 1,
         "rsi": float(rsi(close).iloc[-1]),
-        "target": int(target_positions(prices, cfg).iloc[-1]),
+        "target": float(target_positions(prices, cfg).iloc[-1]),
     }

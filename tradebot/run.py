@@ -7,7 +7,7 @@ import pandas as pd
 
 from .broker import PaperBroker
 from .config import APPROVED, PROFILES, Config
-from .strategy import analyse
+from .strategy import analyse, order_size
 
 NEW_YORK = ZoneInfo("America/New_York")
 
@@ -63,20 +63,26 @@ def decide(broker, cfg: Config, now: datetime) -> tuple[list[tuple], list[str]]:
         a = analyse(finished_days(broker.prices(symbol, start), now), cfg)
         if (now.date() - a["date"]).days > cfg.max_data_age_days:
             raise RuntimeError(f"{symbol}: last price is from {a['date']}, too old to trade on")
+        value = positions.get(symbol, 0.0)
+        change = order_size(a["target"], value, equity, cfg)
         action = "hold" if held else "stay in cash"
-        if a["target"] and not held:
+        if change > 0:
             action = "buy signal"
-            candidates.append((symbol, a["date"]))
-        elif not a["target"] and held:
+            candidates.append((symbol, a["date"], change))
+        elif held and change <= -value:
             sells.append(("sell", symbol))
-            invested -= positions[symbol]
+            invested -= value
             action = "SELL"
+        elif -change >= cfg.min_order_usd:
+            sells.append(("trim", symbol, -change, f"{symbol}-{a['date']}-trim"))
+            invested += change
+            action = f"SELL ${-change:,.2f} of it"
         report.append(f"{symbol} {a['date']}: price {a['price']:.2f}, {cfg.sma_days}-day average "
-                      f"{a['average']:.2f} ({a['distance']:+.1%}), 2-day RSI {a['rsi']:.0f} -> {action}")
+                      f"{a['average']:.2f} ({a['distance']:+.1%}), 2-day RSI {a['rsi']:.0f}, wants {a['target']:.0%} of its limit -> {action}")
 
     buys = []
-    for symbol, day in [] if paused else candidates:
-        usd = min(cfg.max_position * equity, cfg.max_exposure * equity - invested, cash)
+    for symbol, day, wanted in [] if paused else candidates:
+        usd = min(wanted, cfg.max_exposure * equity - invested, cash)
         if usd < cfg.min_order_usd:
             report.append(f"{symbol}: not bought, the investment limit is used up")
             continue
@@ -94,17 +100,27 @@ def main(argv=None) -> None:
     broker = PaperBroker.from_env()
     if args.execute:
         broker.forbid_borrowing()
-    orders, report = decide(broker, PROFILES[args.profile], datetime.now(NEW_YORK))
+    now = datetime.now(NEW_YORK)
+    orders, report = decide(broker, PROFILES[args.profile], now)
     print(f"rules: {args.profile}")
     print("\n".join(report))
     if not args.execute:
         print("analysis only, no orders sent")
         return
+    # One refused order must not hold back the others, but the run ends as failed so that
+    # the workflow tells the owner.
+    problems = [f"yesterday's order did not go through: {o}" for o in broker.failed_orders(now)]
+    send = {"buy": broker.buy, "trim": broker.sell_part, "sell": broker.sell_all}
     for side, symbol, *rest in orders:
-        broker.buy(symbol, *rest) if side == "buy" else broker.sell_all(symbol)
-        print(f"sent: {side} {symbol}")
+        try:
+            send[side](symbol, *rest)
+            print(f"sent: {side} {symbol}")
+        except Exception as e:
+            problems.append(f"{side} {symbol}: {e}")
     if not orders:
         print("no trade needed today")
+    if problems:
+        raise SystemExit("PROBLEM: " + "\n".join(problems))
 
 
 if __name__ == "__main__":

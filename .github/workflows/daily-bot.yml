@@ -6,6 +6,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  issues: write
 jobs:
   trade:
     runs-on: ubuntu-latest
@@ -29,3 +30,17 @@ jobs:
           pip install -q -r requirements.txt
           python -m pytest -q
           python -m tradebot.run --execute
+      - name: Tell the owner when something failed
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="البوت محتاج مراجعة"
+          open=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number')
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --body "حصلت مشكلة تانية: $RUN"
+          else
+            gh issue create --title "$title" --assignee "$GITHUB_REPOSITORY_OWNER" --body "تشغيل اليوم فشل أو أمر اترفض. التفاصيل: $RUN"
+          fi
