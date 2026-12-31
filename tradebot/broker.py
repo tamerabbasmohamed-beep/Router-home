@@ -1,5 +1,6 @@
 """Minimal Alpaca client. It can only reach the paper (simulated money) account."""
 import os
+import time
 
 import pandas as pd
 import requests
@@ -21,7 +22,17 @@ class PaperBroker:
         return cls(key, secret)
 
     def _call(self, method: str, url: str, **kw):
-        r = self.http.request(method, url, timeout=30, **kw)
+        """Reads are retried on temporary failures. Orders are not: see buy()."""
+        for wait in (1, 2, 4, None):
+            try:
+                r = self.http.request(method, url, timeout=30, **kw)
+            except requests.RequestException as e:
+                if method != "GET" or wait is None:
+                    raise RuntimeError(f"{method} {url} failed: {type(e).__name__}") from e
+            else:
+                if method != "GET" or wait is None or (r.status_code != 429 and r.status_code < 500):
+                    break
+            time.sleep(wait)
         if not r.ok:
             raise RuntimeError(f"{method} {url} failed: {r.status_code} {r.text[:300]}")
         return r.json() if r.content else None
@@ -30,8 +41,9 @@ class PaperBroker:
         return self._call("GET", f"{PAPER_URL}/v2/account")
 
     def positions(self) -> dict[str, float]:
+        """Dollar value of each fund held."""
         rows = self._call("GET", f"{PAPER_URL}/v2/positions")
-        return {p["symbol"]: float(p["qty"]) for p in rows}
+        return {p["symbol"]: float(p["market_value"]) for p in rows}
 
     def open_order_symbols(self) -> set[str]:
         rows = self._call("GET", f"{PAPER_URL}/v2/orders", params={"status": "open", "limit": 500})
@@ -43,8 +55,8 @@ class PaperBroker:
                        params={"period": "all", "timeframe": "1D"})
         return max((e for e in h["equity"] if e), default=0.0)
 
-    def closes(self, symbol: str, start: str) -> pd.Series:
-        """Daily closes adjusted for splits and dividends, from the free IEX feed."""
+    def prices(self, symbol: str, start: str) -> pd.DataFrame:
+        """Daily open, high, low and close, adjusted for splits and dividends, from the free IEX feed."""
         params = {"symbols": symbol, "timeframe": "1Day", "start": start, "limit": 10000,
                   "adjustment": "all", "feed": "iex"}
         bars: list[dict] = []
@@ -55,12 +67,27 @@ class PaperBroker:
                 break
             params["page_token"] = page["next_page_token"]
         index = pd.to_datetime([b["t"] for b in bars], utc=True).tz_convert("America/New_York")
-        return pd.Series([float(b["c"]) for b in bars], index=index.tz_localize(None).normalize())
+        rows = [[float(b[k]) for k in "ohlc"] for b in bars]
+        return pd.DataFrame(rows, columns=["open", "high", "low", "close"],
+                            index=index.tz_localize(None).normalize())
+
+    def _order_exists(self, order_id: str) -> bool:
+        r = self.http.request("GET", f"{PAPER_URL}/v2/orders:by_client_order_id", timeout=30,
+                              params={"client_order_id": order_id})
+        if r.status_code not in (200, 404):
+            raise RuntimeError(f"cannot tell whether order {order_id} was placed: {r.status_code}")
+        return r.ok
 
     def buy(self, symbol: str, usd: float, order_id: str) -> None:
-        self._call("POST", f"{PAPER_URL}/v2/orders", json={
-            "symbol": symbol, "notional": f"{usd:.2f}", "side": "buy", "type": "market",
-            "time_in_force": "day", "client_order_id": order_id})
+        """Send once; after a failure, resend only if the broker never received the order."""
+        order = {"symbol": symbol, "notional": f"{usd:.2f}", "side": "buy", "type": "market",
+                 "time_in_force": "day", "client_order_id": order_id}
+        try:
+            self._call("POST", f"{PAPER_URL}/v2/orders", json=order)
+        except RuntimeError:
+            time.sleep(2)
+            if not self._order_exists(order_id):
+                self._call("POST", f"{PAPER_URL}/v2/orders", json=order)
 
     def sell_all(self, symbol: str) -> None:
         self._call("DELETE", f"{PAPER_URL}/v2/positions/{symbol}")

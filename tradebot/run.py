@@ -12,25 +12,33 @@ from .strategy import analyse
 NEW_YORK = ZoneInfo("America/New_York")
 
 
-def finished_days(close: pd.Series, now: datetime) -> pd.Series:
-    """Drop today's price while the market may still be open."""
+def finished_days(prices: pd.DataFrame, now: datetime) -> pd.DataFrame:
+    """Drop today's prices while the market may still be open."""
     today = pd.Timestamp(now.date())
-    return close[close.index < today] if now.time() < time(16, 15) else close[close.index <= today]
+    return prices[prices.index < today] if now.time() < time(16, 15) else prices[prices.index <= today]
 
 
 def decide(broker, cfg: Config, now: datetime) -> tuple[list[tuple], list[str]]:
     """Return (orders, report lines). Raises instead of trading on bad data."""
-    orders, report = [], []
     account = broker.account()
     if account.get("trading_blocked") or account.get("account_blocked"):
         raise RuntimeError("the broker has blocked trading on this account")
     equity, cash = float(account["equity"]), float(account["cash"])
+    yesterday = float(account.get("last_equity") or equity)
     peak = max(broker.peak_equity(), equity)
     halted = equity <= peak * (1 - cfg.max_drawdown)
-    report.append(f"account ${equity:,.2f}, peak ${peak:,.2f}" + ("  LOSS LIMIT HIT: selling only" if halted else ""))
+    paused = equity <= yesterday * (1 - cfg.max_daily_loss)
+    report = [f"account ${equity:,.2f}, peak ${peak:,.2f}"]
+    if halted:
+        report.append("LOSS LIMIT HIT: selling everything, no more buying")
+    elif paused:
+        report.append(f"lost {1 - equity / yesterday:.1%} since yesterday: no new buys today")
 
     positions, pending = broker.positions(), broker.open_order_symbols()
+    # An order still waiting may be a buy, so count it as a full position.
+    invested = sum(positions.values()) + sum(cfg.max_position * equity for s in pending if s not in positions)
     start = (now - timedelta(days=cfg.sma_days * 4)).date().isoformat()
+    sells, candidates = [], []
     for symbol in cfg.symbols:
         if symbol in pending:
             report.append(f"{symbol}: an order is already waiting, skipped")
@@ -38,26 +46,33 @@ def decide(broker, cfg: Config, now: datetime) -> tuple[list[tuple], list[str]]:
         held = positions.get(symbol, 0) > 0
         if halted:  # must work even when price data is missing
             if held:
-                orders.append(("sell", symbol))
+                sells.append(("sell", symbol))
                 report.append(f"{symbol}: SELL (loss limit)")
             continue
-        close = finished_days(broker.closes(symbol, start), now)
-        a = analyse(close, cfg)
+        a = analyse(finished_days(broker.prices(symbol, start), now), cfg)
         if (now.date() - a["date"]).days > cfg.max_data_age_days:
             raise RuntimeError(f"{symbol}: last price is from {a['date']}, too old to trade on")
         action = "hold" if held else "stay in cash"
         if a["target"] and not held:
-            usd = min(cfg.max_exposure * equity / len(cfg.symbols), cash)
-            if usd >= cfg.min_order_usd:
-                orders.append(("buy", symbol, usd, f"{symbol}-{a['date']}-buy"))
-                cash -= usd
-                action = f"BUY ${usd:,.2f}"
+            action = "buy signal"
+            candidates.append((symbol, a["date"]))
         elif not a["target"] and held:
-            orders.append(("sell", symbol))
+            sells.append(("sell", symbol))
+            invested -= positions[symbol]
             action = "SELL"
         report.append(f"{symbol} {a['date']}: price {a['price']:.2f}, {cfg.sma_days}-day average "
                       f"{a['average']:.2f} ({a['distance']:+.1%}), 2-day RSI {a['rsi']:.0f} -> {action}")
-    return orders, report
+
+    buys = []
+    for symbol, day in [] if paused else candidates:
+        usd = min(cfg.max_position * equity, cfg.max_exposure * equity - invested, cash)
+        if usd < cfg.min_order_usd:
+            report.append(f"{symbol}: not bought, the investment limit is used up")
+            continue
+        buys.append(("buy", symbol, usd, f"{symbol}-{day}-buy"))
+        report.append(f"{symbol}: BUY ${usd:,.2f}")
+        cash, invested = cash - usd, invested + usd
+    return sells + buys, report
 
 
 def main(argv=None) -> None:
